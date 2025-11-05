@@ -1,10 +1,11 @@
 use axum::{
     Router,
-    extract::{Host, Query, State},
+    extract::{Query, State},
     http::{StatusCode, Uri},
     response::{IntoResponse, Redirect},
     routing::get,
 };
+use axum_extra::extract::Host;
 use serde::Deserialize;
 use std::{collections::HashMap, net::SocketAddr};
 use tower_cookies::{Cookie, CookieManagerLayer, Cookies, cookie::SameSite};
