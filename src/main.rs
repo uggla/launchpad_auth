@@ -113,6 +113,7 @@ async fn main() {
     let app = Router::new()
         .route("/", get(home))
         .route("/login", get(login))
+        .route("/logout", get(logout))
         .route("/openid/callback", get(openid_callback))
         .with_state(state)
         .layer(CookieManagerLayer::new());
@@ -149,7 +150,7 @@ async fn home(cookies: Cookies) -> impl IntoResponse {
              <p><strong>ID court :</strong> {short_id}</p>\
              <p><strong>Email :</strong> {email}</p>\
              {avatar_block}\
-             <p><a href=\"/login\">Se reconnecter</a></p>",
+             <p><a href=\"/login\">Se reconnecter</a> · <a href=\"/logout\">Se déconnecter</a></p>",
             user = html_escape(&user),
             slug = html_escape(&slug),
             identity = html_escape(&identity),
@@ -225,6 +226,28 @@ async fn login(
     let query = serde_urlencoded::to_string(&params).unwrap();
     let redirect_url = format!("{}?{}", provider, query);
     Redirect::to(&redirect_url)
+}
+
+async fn logout(cookies: Cookies) -> impl IntoResponse {
+    for name in [
+        "lp_user",
+        "lp_user_identity",
+        "lp_user_slug",
+        "lp_user_email",
+        "lp_user_avatar",
+        "csrf",
+    ] {
+        let mut cookie = Cookie::from(name);
+        cookie.set_path("/");
+        cookies.remove(cookie);
+    }
+
+    Html(
+        r#"<h1>👋 Déconnexion effectuée</h1>
+           <p>Votre session locale a été nettoyée.</p>
+           <p><a href="/login">Se reconnecter</a> · <a href="/">Retour à l'accueil</a></p>"#
+            .to_string(),
+    )
 }
 
 #[derive(Deserialize, Debug)]
@@ -382,7 +405,8 @@ async fn openid_callback(
     out.push_str(&format!(
         r#"<p><strong>Identité OpenID :</strong> {}</p>
          <p><strong>ID court :</strong> {}</p>
-         <p>Visitez <a href="/">/</a> pour voir l’état de session.</p>"#,
+         <p>Visitez <a href="/">/</a> pour voir l’état de session.</p>
+         <p><a href="/logout">Se déconnecter</a></p>"#,
         html_escape(&claimed_id),
         html_escape(&short_id)
     ));
