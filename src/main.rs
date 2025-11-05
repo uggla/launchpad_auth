@@ -285,18 +285,14 @@ async fn openid_callback(
         .and_then(|r| r.error_for_status())
     {
         Ok(res) => res.text().await.unwrap_or_default(),
-        Err(e) => {
-            let body = format!("Verification request failed: {e}");
-            return (StatusCode::BAD_GATEWAY, body).into_response();
-        }
+        Err(_) => return Redirect::temporary("/").into_response(),
     };
 
     // La réponse “directe” de l’OP est un texte clé=valeur. On veut `is_valid:true`
     let is_valid = resp_text.lines().any(|l| l.trim() == "is_valid:true");
 
     if !is_valid {
-        let body = format!("OpenID assertion NOT valid.\n\nVerifier response:\n{resp_text}");
-        return (StatusCode::UNAUTHORIZED, body).into_response();
+        return Redirect::temporary("/").into_response();
     }
 
     // 3) Si valide, récupérer l’identité (claimed_id ou identity)
