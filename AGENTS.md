@@ -8,6 +8,7 @@ The service is centered in `src/main.rs`, which wires the Axum router, handlers,
 - `cargo fmt` — formats the whole crate with `rustfmt`.
 - `cargo clippy --all-targets --all-features` — lints with Clippy’s default pedantic hints.
 - `cargo check` — fast static build validation useful for pre-commit hooks.
+- `cargo test` — placeholder until explicit tests exist; add integration tests for auth callbacks before enabling in CI.
 
 ## Coding Style & Naming Conventions
 Follow idiomatic Rust: four-space indentation, snake_case for functions and modules, PascalCase for types, SCREAMING_SNAKE_CASE for constants, and short async handler names. Keep handler logic small and extract helpers into modules if the project grows; place shared utilities in new files under `src/` and expose them with `mod` declarations. Run `cargo fmt -- --check` in CI to enforce formatting, and keep imports ordered by `rustfmt`.
@@ -20,3 +21,9 @@ Prefer Conventional Commit prefixes (`feat:`, `fix:`, `chore:`) followed by an i
 
 ## Security & Configuration Tips
 Never hard-code secrets or Launchpad credentials; rely on environment variables or a `.env` file excluded from version control. When developing with public tunnels, update `BASE_URL` to the externally reachable address so the OpenID provider can complete callbacks. Log sensitive data at debug level only and scrub identifiers before sharing traces outside the team.
+
+## HTTP Routes & Behaviors
+- `GET /` — shows session status; renders Launchpad display name, slug, OpenID URL, email, and avatar when cookies are present; otherwise prompts to visit `/login`.
+- `GET /login` — initiates Launchpad OpenID sign-in. Enforces canonical host defined by `BASE_URL`, issues CSRF nonce cookie, and redirects to `https://login.launchpad.net/+openid`.
+- `GET /openid/callback` — Launchpad return endpoint. Verifies CSRF cookie, calls `check_authentication`, hydrates profile data (display name, slug, logo URL) via Launchpad REST API, persists cookies, and prints a confirmation page. On failures, redirects to `/`.
+- `GET /logout` — purges all `lp_user*` cookies and CSRF nonce, confirming logout with a simple HTML page and links back to `/` or `/login`.
