@@ -169,7 +169,7 @@ async fn openid_callback(
     user_cookie.set_same_site(Some(SameSite::Lax));
     cookies.add(user_cookie);
 
-    let mut drop_csrf = Cookie::named("csrf");
+    let mut drop_csrf = Cookie::from("csrf");
     drop_csrf.set_path("/");
     cookies.remove(drop_csrf);
 
