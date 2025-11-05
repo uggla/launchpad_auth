@@ -19,6 +19,50 @@ fn short_launchpad_identity(url: &str) -> String {
         .to_string()
 }
 
+#[derive(Deserialize)]
+struct LaunchpadProfileSummary {
+    name: String,
+    display_name: String,
+}
+
+struct LaunchpadIdentityDetail {
+    slug: String,
+    display_name: String,
+}
+
+async fn resolve_launchpad_identity(
+    client: &reqwest::Client,
+    identity_url: &str,
+) -> Option<LaunchpadIdentityDetail> {
+    let html = client
+        .get(identity_url)
+        .send()
+        .await
+        .ok()?
+        .text()
+        .await
+        .ok()?;
+    let slug = html.lines().find_map(|line| {
+        let trimmed = line.trim();
+        trimmed
+            .strip_prefix("OpenID Identity URL for ")
+            .map(|rest| rest.split_whitespace().next().unwrap_or("").to_string())
+    })?;
+
+    if slug.is_empty() {
+        return None;
+    }
+
+    let api_url = format!("https://api.launchpad.net/1.0/~{}", slug);
+    let profile: LaunchpadProfileSummary =
+        client.get(api_url).send().await.ok()?.json().await.ok()?;
+
+    Some(LaunchpadIdentityDetail {
+        slug: profile.name,
+        display_name: profile.display_name,
+    })
+}
+
 #[derive(Clone)]
 struct AppState {
     // base URL de votre appli (adapter si reverse proxy)
@@ -65,9 +109,13 @@ async fn home(cookies: Cookies) -> impl IntoResponse {
             .map(|c| c.value().to_string())
             .unwrap_or_else(|| user.clone());
         let short_id = short_launchpad_identity(&identity);
+        let slug = cookies
+            .get("lp_user_slug")
+            .map(|c| c.value().to_string())
+            .unwrap_or_else(|| short_id.clone());
         return format!(
-            "✅ Connecté via Launchpad: {}\nOpenID: {}\nShort ID: {}\n\n(En production, établissez une session serveur)",
-            user, identity, short_id
+            "✅ Connecté via Launchpad: {}\nSlug: {}\nOpenID: {}\nShort ID: {}\n\n(En production, établissez une session serveur)",
+            user, slug, identity, short_id
         );
     }
     "Bonjour ! Visitez /login pour vous connecter via Launchpad OpenID.".to_string()
@@ -185,13 +233,18 @@ async fn openid_callback(
         .cloned()
         .unwrap_or_else(|| "<inconnu>".into());
     let nickname = cb.rest.get("openid.sreg.nickname").cloned();
+    let short_id = short_launchpad_identity(&claimed_id);
+    let profile = resolve_launchpad_identity(&client, &claimed_id).await;
+    let display_name = profile
+        .as_ref()
+        .map(|p| p.display_name.clone())
+        .or(nickname.clone())
+        .unwrap_or_else(|| claimed_id.clone());
+    let slug = profile.as_ref().map(|p| p.slug.clone());
 
     // Ici on “connecte” l’utilisateur. Pour la démo, on met en cookie.
     // En prod : créez une session côté serveur (base + session id signé).
-    let mut user_cookie = Cookie::new(
-        "lp_user",
-        nickname.clone().unwrap_or_else(|| claimed_id.clone()),
-    );
+    let mut user_cookie = Cookie::new("lp_user", display_name.clone());
     user_cookie.set_path("/");
     user_cookie.set_http_only(true);
     user_cookie.set_same_site(Some(SameSite::Lax));
@@ -201,6 +254,13 @@ async fn openid_callback(
     identity_cookie.set_http_only(true);
     identity_cookie.set_same_site(Some(SameSite::Lax));
     cookies.add(identity_cookie);
+    if let Some(slug) = slug.clone() {
+        let mut slug_cookie = Cookie::new("lp_user_slug", slug);
+        slug_cookie.set_path("/");
+        slug_cookie.set_http_only(true);
+        slug_cookie.set_same_site(Some(SameSite::Lax));
+        cookies.add(slug_cookie);
+    }
 
     let mut drop_csrf = Cookie::from("csrf");
     drop_csrf.set_path("/");
@@ -211,10 +271,15 @@ async fn openid_callback(
     if let Some(nickname) = nickname {
         out.push_str(&format!("Pseudo Launchpad: {nickname}\n"));
     }
+    if let Some(profile) = profile {
+        out.push_str(&format!(
+            "Identifiant Launchpad: {}\nNom affiché: {}\n",
+            profile.slug, profile.display_name
+        ));
+    }
     out.push_str(&format!(
         "Identité OpenID: {}\nID court: {}\n\n",
-        claimed_id,
-        short_launchpad_identity(&claimed_id)
+        claimed_id, short_id
     ));
     out.push_str("Visitez / pour voir l’état de session.\n");
     out.into_response()
