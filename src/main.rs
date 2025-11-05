@@ -2,7 +2,7 @@ use axum::{
     Router,
     extract::{Query, State},
     http::{StatusCode, Uri},
-    response::{IntoResponse, Redirect},
+    response::{Html, IntoResponse, Redirect},
     routing::get,
 };
 use axum_extra::extract::Host;
@@ -19,47 +19,69 @@ fn short_launchpad_identity(url: &str) -> String {
         .to_string()
 }
 
+fn html_escape(input: &str) -> String {
+    input
+        .replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+        .replace('"', "&quot;")
+        .replace('\'', "&#39;")
+}
+
 #[derive(Deserialize)]
 struct LaunchpadProfileSummary {
     name: String,
     display_name: String,
+    logo_link: Option<String>,
+    mugshot_link: Option<String>,
 }
 
 struct LaunchpadIdentityDetail {
     slug: String,
     display_name: String,
+    avatar_url: Option<String>,
 }
 
 async fn resolve_launchpad_identity(
     client: &reqwest::Client,
     identity_url: &str,
+    nickname_hint: Option<&str>,
 ) -> Option<LaunchpadIdentityDetail> {
-    let html = client
-        .get(identity_url)
+    let slug = if let Some(nickname) = nickname_hint {
+        nickname.to_string()
+    } else {
+        let html = client
+            .get(identity_url)
+            .send()
+            .await
+            .ok()?
+            .text()
+            .await
+            .ok()?;
+        html.lines().find_map(|line| {
+            let trimmed = line.trim();
+            trimmed
+                .strip_prefix("OpenID Identity URL for ")
+                .map(|rest| rest.split_whitespace().next().unwrap_or("").to_string())
+        })?
+    };
+    let api_url = format!("https://api.launchpad.net/1.0/~{}", slug);
+    let profile: LaunchpadProfileSummary = client
+        .get(api_url)
+        .header("Accept", "application/json")
         .send()
         .await
         .ok()?
-        .text()
+        .error_for_status()
+        .ok()?
+        .json()
         .await
         .ok()?;
-    let slug = html.lines().find_map(|line| {
-        let trimmed = line.trim();
-        trimmed
-            .strip_prefix("OpenID Identity URL for ")
-            .map(|rest| rest.split_whitespace().next().unwrap_or("").to_string())
-    })?;
-
-    if slug.is_empty() {
-        return None;
-    }
-
-    let api_url = format!("https://api.launchpad.net/1.0/~{}", slug);
-    let profile: LaunchpadProfileSummary =
-        client.get(api_url).send().await.ok()?.json().await.ok()?;
 
     Some(LaunchpadIdentityDetail {
         slug: profile.name,
         display_name: profile.display_name,
+        avatar_url: profile.logo_link.or(profile.mugshot_link),
     })
 }
 
@@ -113,12 +135,41 @@ async fn home(cookies: Cookies) -> impl IntoResponse {
             .get("lp_user_slug")
             .map(|c| c.value().to_string())
             .unwrap_or_else(|| short_id.clone());
-        return format!(
-            "✅ Connecté via Launchpad: {}\nSlug: {}\nOpenID: {}\nShort ID: {}\n\n(En production, établissez une session serveur)",
-            user, slug, identity, short_id
+        let email = cookies
+            .get("lp_user_email")
+            .map(|c| c.value().to_string())
+            .unwrap_or_else(|| "Email non fourni".to_string());
+        let avatar = cookies.get("lp_user_avatar").map(|c| c.value().to_string());
+
+        let body = format!(
+            "<h1>✅ Connecté via Launchpad</h1>\
+             <p><strong>Nom affiché :</strong> {user}</p>\
+             <p><strong>Slug :</strong> {slug}</p>\
+             <p><strong>OpenID :</strong> {identity}</p>\
+             <p><strong>ID court :</strong> {short_id}</p>\
+             <p><strong>Email :</strong> {email}</p>\
+             {avatar_block}\
+             <p><a href=\"/login\">Se reconnecter</a></p>",
+            user = html_escape(&user),
+            slug = html_escape(&slug),
+            identity = html_escape(&identity),
+            short_id = html_escape(&short_id),
+            email = html_escape(&email),
+            avatar_block = avatar
+                .map(|url| {
+                    format!(
+                        "<p><img src=\"{}\" alt=\"Avatar Launchpad\" width=\"120\" height=\"120\" /></p>",
+                        html_escape(&url)
+                    )
+                })
+                .unwrap_or_default()
         );
+        return Html(body);
     }
-    "Bonjour ! Visitez /login pour vous connecter via Launchpad OpenID.".to_string()
+    Html(
+        "Bonjour ! Visitez <a href=\"/login\">/login</a> pour vous connecter via Launchpad OpenID."
+            .to_string(),
+    )
 }
 
 async fn login(
@@ -234,13 +285,21 @@ async fn openid_callback(
         .unwrap_or_else(|| "<inconnu>".into());
     let nickname = cb.rest.get("openid.sreg.nickname").cloned();
     let short_id = short_launchpad_identity(&claimed_id);
-    let profile = resolve_launchpad_identity(&client, &claimed_id).await;
+    let email = cb.rest.get("openid.sreg.email").cloned();
+    let profile = resolve_launchpad_identity(&client, &claimed_id, nickname.as_deref()).await;
     let display_name = profile
         .as_ref()
         .map(|p| p.display_name.clone())
         .or(nickname.clone())
         .unwrap_or_else(|| claimed_id.clone());
-    let slug = profile.as_ref().map(|p| p.slug.clone());
+    let slug = profile
+        .as_ref()
+        .map(|p| p.slug.clone())
+        .or(nickname.clone());
+    let avatar_url = profile
+        .as_ref()
+        .and_then(|p| p.avatar_url.clone())
+        .or_else(|| cb.rest.get("openid.ax.value.ext1.value").cloned());
 
     // Ici on “connecte” l’utilisateur. Pour la démo, on met en cookie.
     // En prod : créez une session côté serveur (base + session id signé).
@@ -260,6 +319,32 @@ async fn openid_callback(
         slug_cookie.set_http_only(true);
         slug_cookie.set_same_site(Some(SameSite::Lax));
         cookies.add(slug_cookie);
+    } else {
+        let mut remove = Cookie::from("lp_user_slug");
+        remove.set_path("/");
+        cookies.remove(remove);
+    }
+    if let Some(email) = email.clone() {
+        let mut email_cookie = Cookie::new("lp_user_email", email);
+        email_cookie.set_path("/");
+        email_cookie.set_http_only(true);
+        email_cookie.set_same_site(Some(SameSite::Lax));
+        cookies.add(email_cookie);
+    } else {
+        let mut remove = Cookie::from("lp_user_email");
+        remove.set_path("/");
+        cookies.remove(remove);
+    }
+    if let Some(avatar_url) = avatar_url.clone() {
+        let mut avatar_cookie = Cookie::new("lp_user_avatar", avatar_url);
+        avatar_cookie.set_path("/");
+        avatar_cookie.set_http_only(true);
+        avatar_cookie.set_same_site(Some(SameSite::Lax));
+        cookies.add(avatar_cookie);
+    } else {
+        let mut remove = Cookie::from("lp_user_avatar");
+        remove.set_path("/");
+        cookies.remove(remove);
     }
 
     let mut drop_csrf = Cookie::from("csrf");
@@ -267,20 +352,39 @@ async fn openid_callback(
     cookies.remove(drop_csrf);
 
     let mut out = String::new();
-    out.push_str("✅ Authentification validée par Launchpad.\n");
+    out.push_str("<h1>✅ Authentification validée par Launchpad</h1>");
     if let Some(nickname) = nickname {
-        out.push_str(&format!("Pseudo Launchpad: {nickname}\n"));
+        out.push_str(&format!(
+            "<p><strong>Pseudo Launchpad :</strong> {}</p>",
+            html_escape(&nickname)
+        ));
     }
     if let Some(profile) = profile {
         out.push_str(&format!(
-            "Identifiant Launchpad: {}\nNom affiché: {}\n",
-            profile.slug, profile.display_name
+            "<p><strong>Identifiant Launchpad :</strong> {}</p>\
+             <p><strong>Nom affiché :</strong> {}</p>",
+            html_escape(&profile.slug),
+            html_escape(&profile.display_name)
+        ));
+    }
+    if let Some(email) = email {
+        out.push_str(&format!(
+            "<p><strong>Email :</strong> {}</p>",
+            html_escape(&email)
+        ));
+    }
+    if let Some(url) = avatar_url {
+        out.push_str(&format!(
+            r#"<p><img src="{}" alt="Avatar Launchpad" width="160" height="160" /></p>"#,
+            html_escape(&url)
         ));
     }
     out.push_str(&format!(
-        "Identité OpenID: {}\nID court: {}\n\n",
-        claimed_id, short_id
+        r#"<p><strong>Identité OpenID :</strong> {}</p>
+         <p><strong>ID court :</strong> {}</p>
+         <p>Visitez <a href="/">/</a> pour voir l’état de session.</p>"#,
+        html_escape(&claimed_id),
+        html_escape(&short_id)
     ));
-    out.push_str("Visitez / pour voir l’état de session.\n");
-    out.into_response()
+    Html(out).into_response()
 }
