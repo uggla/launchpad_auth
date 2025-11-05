@@ -11,6 +11,14 @@ use std::{collections::HashMap, net::SocketAddr};
 use tower_cookies::{Cookie, CookieManagerLayer, Cookies, cookie::SameSite};
 use uuid::Uuid;
 
+fn short_launchpad_identity(url: &str) -> String {
+    url.trim_end_matches('/')
+        .rsplit('/')
+        .next()
+        .unwrap_or(url)
+        .to_string()
+}
+
 #[derive(Clone)]
 struct AppState {
     // base URL de votre appli (adapter si reverse proxy)
@@ -52,9 +60,14 @@ async fn main() {
 async fn home(cookies: Cookies) -> impl IntoResponse {
     if let Some(c) = cookies.get("lp_user") {
         let user = c.value().to_string();
+        let identity = cookies
+            .get("lp_user_identity")
+            .map(|c| c.value().to_string())
+            .unwrap_or_else(|| user.clone());
+        let short_id = short_launchpad_identity(&identity);
         return format!(
-            "✅ Connecté via Launchpad: {}\n\n(En production, établissez une session serveur)",
-            user
+            "✅ Connecté via Launchpad: {}\nOpenID: {}\nShort ID: {}\n\n(En production, établissez une session serveur)",
+            user, identity, short_id
         );
     }
     "Bonjour ! Visitez /login pour vous connecter via Launchpad OpenID.".to_string()
@@ -90,7 +103,7 @@ async fn login(
     );
     let realm = &state.base_url; // en prod, mettez votre domaine racine (schéma + host + port)
 
-    let params: Vec<(&str, String)> = vec![
+    let mut params: Vec<(&str, String)> = vec![
         ("openid.ns", ns.to_string()),
         ("openid.mode", "checkid_setup".to_string()),
         ("openid.claimed_id", identifier_select.to_string()),
@@ -98,6 +111,16 @@ async fn login(
         ("openid.return_to", return_to),
         ("openid.realm", realm.to_string()),
     ];
+    params.extend([
+        (
+            "openid.ns.sreg",
+            "http://openid.net/extensions/sreg/1.1".to_string(),
+        ),
+        (
+            "openid.sreg.optional",
+            "nickname,email,fullname".to_string(),
+        ),
+    ]);
 
     // Construire l’URL de redirection
     let query = serde_urlencoded::to_string(&params).unwrap();
@@ -161,14 +184,23 @@ async fn openid_callback(
         .or_else(|| cb.rest.get("openid.identity"))
         .cloned()
         .unwrap_or_else(|| "<inconnu>".into());
+    let nickname = cb.rest.get("openid.sreg.nickname").cloned();
 
     // Ici on “connecte” l’utilisateur. Pour la démo, on met en cookie.
     // En prod : créez une session côté serveur (base + session id signé).
-    let mut user_cookie = Cookie::new("lp_user", claimed_id.clone());
+    let mut user_cookie = Cookie::new(
+        "lp_user",
+        nickname.clone().unwrap_or_else(|| claimed_id.clone()),
+    );
     user_cookie.set_path("/");
     user_cookie.set_http_only(true);
     user_cookie.set_same_site(Some(SameSite::Lax));
     cookies.add(user_cookie);
+    let mut identity_cookie = Cookie::new("lp_user_identity", claimed_id.clone());
+    identity_cookie.set_path("/");
+    identity_cookie.set_http_only(true);
+    identity_cookie.set_same_site(Some(SameSite::Lax));
+    cookies.add(identity_cookie);
 
     let mut drop_csrf = Cookie::from("csrf");
     drop_csrf.set_path("/");
@@ -176,7 +208,14 @@ async fn openid_callback(
 
     let mut out = String::new();
     out.push_str("✅ Authentification validée par Launchpad.\n");
-    out.push_str(&format!("Identité: {claimed_id}\n\n"));
+    if let Some(nickname) = nickname {
+        out.push_str(&format!("Pseudo Launchpad: {nickname}\n"));
+    }
+    out.push_str(&format!(
+        "Identité OpenID: {}\nID court: {}\n\n",
+        claimed_id,
+        short_launchpad_identity(&claimed_id)
+    ));
     out.push_str("Visitez / pour voir l’état de session.\n");
     out.into_response()
 }
